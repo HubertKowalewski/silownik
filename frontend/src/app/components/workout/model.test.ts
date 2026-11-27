@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { Session } from "../../../lib/api";
 import {
-  blocksFromSession, completedSets, completeInBlock, convertEffort, durationOf, emptyDraft, normalizeDraft, row, setsPayload, tonnageOf,
+  Block, blocksFromSession, completedSets, completeFilled, completeInBlock, convertEffort, durationOf, emptyDraft, isAccidentalUndo,
+  normalizeDraft, prefillFromLast, row, setsPayload, tonnageOf, UNDO_GUARD_MS, untickedFilled,
 } from "./model";
 
 const session: Session = {
@@ -75,5 +76,52 @@ describe("model treningu", () => {
     const after = completeInBlock(afterWarmup, b.sets[1].key);
     expect(after.sets.map((s) => [s.weight, s.done])).toEqual(
       [["40", true], ["80", true], ["80", false], ["75", false], ["80", false]]);         // wpisany ciężar zostaje
+  });
+});
+
+describe("ciężar z ostatniego treningu i ochrona serii", () => {
+  const planBlock = (): Block => ({
+    key: "b", exercise: 1, name: "Wyciskanie hantli / Dumbbell press", target: "3×8", rest: 120,
+    sets: [row("35", "8", { auto: true }), row("35", "8", { auto: true }), row("35", "8", { auto: true })],
+  });
+  const last = [
+    { weight: 20, reps: 10, is_warmup: true },
+    { weight: 36, reps: 8 }, { weight: 36, reps: 7 },
+  ];
+
+  it("zastępuje ciężar z planu wynikiem z ostatniego treningu (36×8 zamiast 35×8)", () => {
+    const b = prefillFromLast(planBlock(), last);
+    expect(b.sets.map((s) => `${s.weight}×${s.reps}`)).toEqual(["36×8", "36×7", "36×7"]);   // rozgrzewka pominięta
+    expect(b.sets.every((s) => !s.auto)).toBe(true);
+  });
+
+  it("nie nadpisuje tego, co użytkownik wpisał albo zaliczył", () => {
+    const start = planBlock();
+    start.sets[0] = { ...start.sets[0], weight: "40", auto: false };
+    start.sets[1] = { ...start.sets[1], done: true };
+    const b = prefillFromLast(start, last);
+    expect(b.sets.map((s) => s.weight)).toEqual(["40", "35", "36"]);
+  });
+
+  it("ćwiczeniu dodanemu ręcznie daje tyle serii, ile było ostatnio", () => {
+    const added: Block = { ...planBlock(), sets: [row("", "", { auto: true })] };
+    expect(prefillFromLast(added, last, true).sets.map((s) => `${s.weight}×${s.reps}`)).toEqual(["36×8", "36×7"]);
+    expect(prefillFromLast(added, [])).toEqual(added);   // pierwszy raz - bez zmian
+  });
+
+  it("drugie dotknięcie „Zalicz” tuż po zaliczeniu nie cofa serii", () => {
+    const block = planBlock();
+    const done = completeInBlock(block, block.sets[0].key, 1000).sets[0];
+    expect(isAccidentalUndo(done, 1000 + 400)).toBe(true);
+    expect(isAccidentalUndo(done, 1000 + UNDO_GUARD_MS + 1)).toBe(false);
+  });
+
+  it("wskazuje wypełnione, ale niezaliczone serie i potrafi je zaliczyć przed zapisem", () => {
+    const block = planBlock();
+    block.sets[0] = { ...block.sets[0], done: true };
+    block.sets[2] = { ...block.sets[2], weight: "" };
+    const draft = { ...emptyDraft(), blocks: [block] };
+    expect(untickedFilled(draft).map((x) => x.count)).toEqual([1]);
+    expect(completedSets(completeFilled(draft)).length).toBe(2);   // pusta seria dalej pominięta
   });
 });

@@ -259,7 +259,7 @@ class WorkoutSessionSerializer(serializers.ModelSerializer):
 
     def validate_plan(self, plan):
         user = self.context['request'].user
-        if plan and plan.creator_id != user.id and not plan.is_public:
+        if plan and not plan.is_owned_by(user) and not plan.is_public:
             raise serializers.ValidationError("Nie masz dostępu do tego planu.")
         return plan
 
@@ -400,7 +400,7 @@ class WorkoutPlanSerializer(serializers.ModelSerializer):
                   'fork_count', 'exercise_count', 'comment_count', 'is_owner', 'is_hidden']
         read_only_fields = ['created_at', 'updated_at', 'parent_plan', 'is_hidden']
 
-    # liczniki z adnotacji zapytania (views.plans.with_details); bez niej - osobne zapytanie
+    # liczniki z adnotacji zapytania (WorkoutPlan.objects.with_details()); bez niej - osobne zapytanie
     def get_fork_count(self, obj) -> int:
         return obj.n_forks if hasattr(obj, 'n_forks') else obj.forks.count()
 

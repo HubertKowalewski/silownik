@@ -125,6 +125,9 @@ export type User = {
 };
 export type Option = { value: string; label: string };
 export type BodyArea = { id: number; code: string; name: string };
+/** Filtry tablicy w Społeczności: partia mięśni i okres (dziś / ten tydzień / ten miesiąc). */
+export type FeedFilters = { muscle?: string; period?: "today" | "week" | "month" | "" };
+
 export type Meta = {
   equipment: Option[];
   goals: Option[];
@@ -586,7 +589,7 @@ export const trainingApi = {
       note: string;
       rep_records: RepRecord[];
       suggestion: Suggestion | null;
-      last_sets: { weight: number; reps: number; rpe: number | null; rir: number | null; date: string }[];
+      last_sets: { weight: number; reps: number; rpe: number | null; rir: number | null; is_warmup?: boolean; date: string }[];
     }>(`/api/sessions/last-for-exercise/${exerciseId}/${range ? `?reps_min=${range.reps_min}${range.reps_max ? `&reps_max=${range.reps_max}` : ""}${range.rir != null ? `&rir=${range.rir}` : ""}` : ""}`),
   planSuggestions: (planId: number, dayId?: number | null) =>
     api.get<Record<string, Suggestion>>(`/api/plans/${planId}/suggestions/${dayId ? `?day=${dayId}` : ""}`),
@@ -663,8 +666,13 @@ export const trainingApi = {
 
   publicProfile: (username: string) => api.get<PublicProfile>(`/api/users/${encodeURIComponent(username)}/`),
   notifications: () => api.get<Notification[]>("/api/notifications/"),
-  feed: (tab: "all" | "following", before?: string | null) =>
-    api.get<FeedPage>(`/api/feed/?tab=${tab}${before ? `&before=${encodeURIComponent(before)}` : ""}`),
+  feed: (tab: "all" | "following", before?: string | null, filters: FeedFilters = {}) => {
+    const q = new URLSearchParams({ tab });
+    if (before) q.set("before", before);
+    if (filters.muscle) q.set("muscle", filters.muscle);
+    if (filters.period) q.set("period", filters.period);
+    return api.get<FeedPage>(`/api/feed/?${q}`);
+  },
   userWorkouts: (username: string, before?: string | null) =>
     api.get<FeedPage>(`/api/users/${encodeURIComponent(username)}/workouts/${before ? `?before=${encodeURIComponent(before)}` : ""}`),
   follow: (username: string) =>

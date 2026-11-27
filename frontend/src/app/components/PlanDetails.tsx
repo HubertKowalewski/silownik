@@ -55,54 +55,43 @@ function ForkPanel({ plan, onClose }: { plan: WorkoutPlan; onClose: () => void }
       <CardContent className="space-y-3">
         {!preview && !error && <Spinner text="Przeliczanie obciążeń..." />}
         {preview && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-muted-foreground">
-                  <th className="py-1 pr-2">Jednostka</th><th className="py-1 pr-2">Ćwiczenie</th>
-                  <th className="py-1 pr-2">Serie</th><th className="py-1 pr-2">W planie</th>
-                  <th className="py-1 pr-2">Dla Ciebie</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.items.map((it) => {
-                  const w = warnings.get(it.plan_exercise_id);
-                  return (
-                    <tr key={it.plan_exercise_id} className="border-t border-border align-top">
-                      <td className="py-2 pr-2">{it.day_name}</td>
-                      <td className="py-2 pr-2">
-                        <ExerciseName name={it.exercise_name} />
-                        {w && (
-                          <div className="mt-1 space-y-1 text-xs text-warning">
-                            <span className="flex items-center gap-1"><AlertTriangle className="h-3 w-3" /> obciąża: {w.areas.join(", ")}</span>
-                            {w.substitutes.length > 0 && (
-                              <NativeSelect className="h-8 text-xs" value={subs[it.plan_exercise_id] ?? ""}
-                                onChange={(e) => {
-                                  const next = { ...subs };
-                                  if (e.target.value) next[it.plan_exercise_id] = Number(e.target.value);
-                                  else delete next[it.plan_exercise_id];
-                                  setSubs(next);
-                                }}>
-                                <option value="">Zostaw ćwiczenie z planu</option>
-                                {w.substitutes.map((s) => <option key={s.id} value={s.id}>Zamień na: {s.name}</option>)}
-                              </NativeSelect>
-                            )}
-                          </div>
+          // lista zamiast tabeli - na telefonie przeliczony ciężar (najważniejsza kolumna) jest od razu widoczny
+          <ul className="divide-y divide-border">
+            {preview.items.map((it) => {
+              const w = warnings.get(it.plan_exercise_id);
+              return (
+                <li key={it.plan_exercise_id} className="grid gap-x-4 gap-y-1 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(8rem,auto)]">
+                  <div className="min-w-0">
+                    <p className="text-xs text-muted-foreground">{it.day_name} · {it.sets}×{it.reps} · w planie: {loadText(it)}</p>
+                    <ExerciseName name={it.exercise_name} />
+                    {w && (
+                      <div className="mt-1 space-y-1 text-xs text-warning">
+                        <span className="flex items-center gap-1"><AlertTriangle className="h-3 w-3" /> obciąża: {w.areas.join(", ")}</span>
+                        {w.substitutes.length > 0 && (
+                          <NativeSelect className="h-8 text-xs" value={subs[it.plan_exercise_id] ?? ""}
+                            onChange={(e) => {
+                              const next = { ...subs };
+                              if (e.target.value) next[it.plan_exercise_id] = Number(e.target.value);
+                              else delete next[it.plan_exercise_id];
+                              setSubs(next);
+                            }}>
+                            <option value="">Zostaw ćwiczenie z planu</option>
+                            {w.substitutes.map((s) => <option key={s.id} value={s.id}>Zamień na: {s.name}</option>)}
+                          </NativeSelect>
                         )}
-                      </td>
-                      <td className="py-2 pr-2">{it.sets}×{it.reps}</td>
-                      <td className="py-2 pr-2">{loadText(it)}</td>
-                      <td className="py-2 pr-2">
-                        {it.suggested_weight != null ? <strong>{fmtKg(it.suggested_weight)}</strong>
-                          : it.needs_calibration ? <Badge variant="destructive">kalibracja</Badge> : "wg RPE"}
-                        <span className="block text-xs text-muted-foreground">{it.based_on}</span>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-sm sm:text-right">
+                    <span className="text-xs text-muted-foreground sm:hidden">Dla Ciebie: </span>
+                    {it.suggested_weight != null ? <strong className="text-base">{fmtKg(it.suggested_weight)}</strong>
+                      : it.needs_calibration ? <Badge variant="destructive">kalibracja</Badge> : "wg RPE"}
+                    <span className="block text-xs text-muted-foreground">{it.based_on}</span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
         {calibrate.length > 0 && (
           <p className="rounded-md bg-muted p-3 text-sm">

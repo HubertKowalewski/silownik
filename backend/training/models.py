@@ -5,7 +5,8 @@ z rozdziału 2 pracy.
 """
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import models
+from django.db import models, transaction
+from django.db.models import Count, Q
 from django.utils import timezone
 
 # --- SŁOWNIKI -------------------------------------------------------------
@@ -160,8 +161,59 @@ class HealthProfile(models.Model):
 
 # --- PLANY ------------------------------------------------------------------
 
+class WorkoutPlanQuerySet(models.QuerySet):
+    """Zapytania o plany w jednym miejscu: kto widzi który plan i jak filtrować listę (WF-10, WF-13).
+
+    Widoki nie składają warunków widoczności samodzielnie, tylko wywołują te metody, np.
+    ``WorkoutPlan.objects.visible_to(user).search(...)``.
+    """
+
+    def with_details(self):
+        """Jednostki, ćwiczenia i liczniki w stałej liczbie zapytań, niezależnie od wielkości planu (WN-01)."""
+        return (self.select_related('creator', 'parent_plan__creator')
+                .prefetch_related('days__exercises__exercise')
+                .annotate(n_forks=Count('forks', distinct=True),
+                          n_exercises=Count('exercises', distinct=True),
+                          n_comments=Count('comments', filter=Q(comments__is_hidden=False), distinct=True)))
+
+    def owned_by(self, user):
+        return self.filter(creator=user)
+
+    def public(self):
+        """Plany udostępnione innym i nieukryte przez moderatora."""
+        return self.filter(is_public=True, is_hidden=False)
+
+    def visible_to(self, user):
+        """Własne plany użytkownika oraz publiczne plany innych osób."""
+        return self.filter(Q(creator=user) | Q(is_public=True, is_hidden=False))
+
+    def for_scope(self, user, scope=None):
+        """Zakładki listy planów: 'mine' - moje, 'public' - społeczność, brak - wszystko, co widzę."""
+        if scope == 'mine':
+            return self.owned_by(user)
+        if scope == 'public':
+            return self.public()
+        return self.visible_to(user)
+
+    def search(self, text='', goal='', level='', days=None):
+        qs = self
+        if text:
+            qs = qs.filter(Q(title__icontains=text) | Q(description__icontains=text))
+        if goal:
+            qs = qs.filter(goal=goal)
+        if level:
+            qs = qs.filter(level=level)
+        if days:
+            qs = qs.filter(days_per_week=days)
+        return qs
+
+
 class WorkoutPlan(models.Model):
-    """Plan treningowy (WF-08 - WF-12, WF-16)."""
+    """Plan treningowy (WF-08 - WF-12, WF-16).
+
+    Oprócz pól model zawiera zachowanie planu: kto może go oglądać i zmieniać, jak powstaje jego kopia
+    i jak przebiega klonowanie z przeliczeniem obciążeń. Widoki REST tylko wywołują te metody.
+    """
     title = models.CharField(max_length=150)
     creator = models.ForeignKey(User, on_delete=models.CASCADE, related_name='created_plans')
     description = models.TextField(blank=True)
@@ -183,8 +235,89 @@ class WorkoutPlan(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = WorkoutPlanQuerySet.as_manager()
+
+    # pola pozycji przenoszone do kopii planu
+    COPIED_ITEM_FIELDS = ('exercise_id', 'order', 'target_sets', 'target_reps', 'target_reps_max', 'target_rir',
+                          'load_type', 'load_value', 'rest_seconds', 'notes')
+
     def __str__(self):
         return f"{self.title} ({self.creator.username})"
+
+    # --- uprawnienia ---------------------------------------------------------
+
+    def is_owned_by(self, user) -> bool:
+        return self.creator_id == user.id
+
+    def can_be_viewed_by(self, user) -> bool:
+        """Właściciel, każdy przy planie publicznym (ukryty - tylko personel) i osoba, która go sklonowała."""
+        return (self.is_owned_by(user) or (self.is_public and (not self.is_hidden or user.is_staff))
+                or self.forks.filter(creator=user).exists())
+
+    def fits_equipment(self, allowed) -> bool:
+        """Czy plan da się wykonać z wybranym sprzętem."""
+        return set(self.required_equipment or []) <= set(allowed)
+
+    def consultation_thread(self, user) -> 'WorkoutPlan':
+        """Wątek konsultacji prowadzony jest przy planie oryginalnym - także z poziomu kopii (WF-19)."""
+        if self.parent_plan_id and self.is_owned_by(user):
+            return self.parent_plan
+        return self
+
+    # --- kopie i klonowanie ---------------------------------------------------
+
+    @transaction.atomic
+    def copy_to(self, owner, item_overrides=None, **plan_fields) -> 'WorkoutPlan':
+        """Kopia planu z jednostkami i pozycjami jako nowy, prywatny plan użytkownika `owner`.
+
+        `item_overrides(item) -> dict` podmienia pola pozycji (np. ćwiczenie i ciężar przy klonowaniu
+        cudzego planu - WF-17); bez niego powstaje wierna kopia (duplikowanie własnego planu - WF-11).
+        """
+        copy = WorkoutPlan.objects.create(
+            title=f'{self.title} (kopia)'[:150], creator=owner, description=self.description, is_public=False,
+            goal=self.goal, level=self.level, days_per_week=self.days_per_week,
+            duration_weeks=self.duration_weeks, required_equipment=self.required_equipment, **plan_fields)
+        for day in self.days.all():
+            new_day = PlanDay.objects.create(plan=copy, week=day.week, order=day.order, name=day.name)
+            PlanExercise.objects.bulk_create([PlanExercise(plan=copy, day=new_day, **{
+                field: getattr(item, field) for field in self.COPIED_ITEM_FIELDS
+            } | (item_overrides(item) if item_overrides else {})) for item in day.exercises.all()])
+        return copy
+
+    def fork_error(self, user) -> str | None:
+        """Powód, dla którego `user` nie może sklonować planu, albo None."""
+        if self.is_owned_by(user):
+            return 'Nie możesz sklonować własnego planu - użyj „Duplikuj”.'
+        if not self.is_public:
+            return 'Plan nie jest publiczny.'
+        return None
+
+    @transaction.atomic
+    def fork_for(self, user, substitutions=None, share_progress=False) -> tuple['WorkoutPlan', list[dict]]:
+        """Klonowanie z przeliczeniem obciążeń na możliwości odbiorcy (WF-16 - WF-18).
+
+        `substitutions` {id pozycji: id ćwiczenia} - zamienniki wybrane przy ostrzeżeniach zdrowotnych.
+        Zwraca nowy plan i wiersze przeliczenia (podgląd tego, co trafiło do kopii).
+        """
+        from .analytics import scale_plan_for  # analityka importuje modele - import w metodzie
+        valid_ids = {str(i) for i in self.exercises.values_list('id', flat=True)}
+        substitutions = {k: v for k, v in (substitutions or {}).items()
+                         if k in valid_ids and Exercise.objects.filter(pk=v).exists()}
+        scaled = {row['plan_exercise_id']: row for row in scale_plan_for(user, self, substitutions)}
+
+        def scaled_load(item):
+            row = scaled[item.id]
+            return {
+                'exercise_id': row['exercise_id'],
+                # pozycje w kg otrzymują ciężar przeliczony dla odbiorcy
+                'load_value': (row['suggested_weight']
+                               if item.load_type == LoadType.KG and row['suggested_weight'] else item.load_value),
+                'calculated_weight': row['suggested_weight'], 'needs_calibration': row['needs_calibration'],
+            }
+
+        fork = self.copy_to(user, item_overrides=scaled_load, parent_plan=self,
+                            share_progress_with_author=bool(share_progress))
+        return fork, list(scaled.values())
 
 
 class PlanDay(models.Model):

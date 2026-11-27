@@ -150,7 +150,7 @@ class WorkoutSessionViewSet(IdempotentCreateMixin, viewsets.ModelViewSet):
             'note': note.text if note else '',
             'rep_records': [{'reps': n, 'weight': r['weight'], 'date': r['date']} for n, r in sorted(records.items())],
             'suggestion': suggestion,
-            'last_sets': [{'weight': s.weight, 'reps': s.reps, 'rpe': s.rpe, 'rir': s.rir,
+            'last_sets': [{'weight': s.weight, 'reps': s.reps, 'rpe': s.rpe, 'rir': s.rir, 'is_warmup': s.is_warmup,
                            'date': last_session.date_completed.isoformat()} for s in sets],
         })
 

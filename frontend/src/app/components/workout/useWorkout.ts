@@ -11,8 +11,9 @@ import { saveOrQueue } from "../../../lib/offline";
 import { storage } from "../../../lib/storage";
 import { DEFAULT_PREFS, RestPrefs, startTimer, TimerState, unlockAudio } from "../RestTimer";
 import {
-  Block, blocksFromDay, blocksFromSession, completedSets, completeInBlock, convertEffort, Draft, durationOf, emptyDraft, hasCompletedSets,
-  newKey, normalizeDraft, row, Scale, scaleOf, SetRow, setsPayload, shortName, STORAGE, tonnageOf,
+  Block, blocksFromDay, blocksFromSession, completedSets, completeFilled, completeInBlock, convertEffort, Draft, durationOf,
+  emptyDraft, hasCompletedSets, isAccidentalUndo, newKey, normalizeDraft, prefillFromLast, row, Scale, scaleOf, SetRow,
+  setsPayload, shortName, STORAGE, tonnageOf, untickedFilled,
 } from "./model";
 
 export type Summary = {
@@ -22,6 +23,9 @@ export type Summary = {
 };
 
 type Range = { reps_min: number; reps_max?: number | null; rir?: number | null };
+// "plan" - zastąp ciężary z planu wynikiem z ostatniego treningu; "expand" - jak "plan", a ćwiczeniu dodanemu
+// ręcznie z jedną pustą serią daj tyle serii, ile było ostatnio
+type Prefill = "plan" | "expand";
 
 export function useWorkout() {
   const exercises = useExercises();
@@ -80,11 +84,15 @@ export function useWorkout() {
   const setField = (patch: Partial<Pick<Draft, "notes" | "hr" | "share">>) => setDraft((d) => ({ ...d, ...patch }));
   const setBlock = (bk: string, patch: Partial<Block>) =>
     setDraft((d) => ({ ...d, blocks: d.blocks.map((b) => (b.key === bk ? { ...b, ...patch } : b)) }));
-  const updateSet = (bk: string, sk: string, patch: Partial<SetRow>) =>
+  const updateSet = (bk: string, sk: string, patch: Partial<SetRow>) => {
+    // wartość zmieniona ręcznie nie zostanie już nadpisana wynikiem z ostatniego treningu
+    const edited = "weight" in patch || "reps" in patch ? { auto: false } : {};
     setDraft((d) => ({
       ...d,
-      blocks: d.blocks.map((b) => (b.key !== bk ? b : { ...b, sets: b.sets.map((s) => (s.key === sk ? { ...s, ...patch } : s)) })),
+      blocks: d.blocks.map((b) => (b.key !== bk ? b
+        : { ...b, sets: b.sets.map((s) => (s.key === sk ? { ...s, ...patch, ...edited } : s)) })),
     }));
+  };
   const removeBlock = (bk: string) => setDraft((d) => ({ ...d, blocks: d.blocks.filter((b) => b.key !== bk) }));
   const moveBlock = (bk: string, delta: -1 | 1) =>
     setDraft((d) => {
@@ -118,14 +126,23 @@ export function useWorkout() {
   const confirmReplace = () =>
     !hasCompletedSets(draft) || confirm("Masz niezapisany trening w toku. Zastąpić go?");
 
-  /** Ostatnie wykonanie ćwiczenia, notatka i propozycja ciężaru (podwójna progresja). */
-  const loadHint = async (exerciseId: number, blockKey: string, range?: Range) => {
+  /** Ostatnie wykonanie ćwiczenia, notatka i propozycja ciężaru (podwójna progresja).
+   *  Z `prefill` ciężary i powtórzenia z ostatniego treningu trafiają do serii wpisanych automatycznie z planu. */
+  const loadHint = async (exerciseId: number, blockKey: string, range?: Range, prefill?: Prefill) => {
     try {
       const d = await trainingApi.lastForExercise(exerciseId, range);
-      const hint = d.last_sets.length
-        ? `Poprzednio (${fmtDate(d.last_sets[0].date)}): ${d.last_sets.map((s) => fmtSet(s.weight, s.reps)).join(", ")}`
+      const work = d.last_sets.filter((s) => !s.is_warmup);
+      const hint = work.length
+        ? `Poprzednio (${fmtDate(work[0].date)}): ${work.map((s) => fmtSet(s.weight, s.reps)).join(", ")}`
         : "Pierwszy raz wykonujesz to ćwiczenie.";
-      setBlock(blockKey, { hint, note: d.note, suggestion: d.suggestion });
+      setDraft((dr) => ({
+        ...dr,
+        blocks: dr.blocks.map((b) => {
+          if (b.key !== blockKey || b.exercise !== exerciseId) return b;
+          const withHint = { ...b, hint, note: d.note, suggestion: d.suggestion };
+          return prefill ? prefillFromLast(withHint, d.last_sets, prefill === "expand") : withHint;
+        }),
+      }));
       if (d.estimated_1rm) setRecords((r) => ({ ...r, [exerciseId]: d.estimated_1rm! }));
     } catch {
       /* offline - trening działa bez podpowiedzi */
@@ -138,7 +155,7 @@ export function useWorkout() {
     const blocks = remembered(blocksFromDay(day, prefs.default_rest_seconds));
     setDraft({ ...emptyDraft(), planId: p.id, dayId: day.id ?? null, blocks });
     setSummary(null);
-    blocks.forEach((b) => loadHint(b.exercise, b.key, { reps_min: b.repsMin!, reps_max: b.repsMax, rir: b.targetRir }));
+    blocks.forEach((b) => loadHint(b.exercise, b.key, { reps_min: b.repsMin!, reps_max: b.repsMax, rir: b.targetRir }, "plan"));
   };
 
   const loadSession = (s: Session, mode: "edit" | "repeat") => {
@@ -158,10 +175,10 @@ export function useWorkout() {
   const addExercise = (exerciseId: number) => {
     const ex = exercises.find((e) => e.id === exerciseId);
     if (!ex) return;
-    const b: Block = { key: newKey(), exercise: ex.id, name: ex.name, target: "poza planem", rest: prefs.default_rest_seconds, sets: [row()],
-      scale: exerciseScales[ex.id] };
+    const b: Block = { key: newKey(), exercise: ex.id, name: ex.name, target: "poza planem", rest: prefs.default_rest_seconds,
+      sets: [row("", "", { auto: true })], scale: exerciseScales[ex.id] };
     setDraft((d) => ({ ...d, blocks: [...d.blocks, b] }));
-    loadHint(ex.id, b.key);
+    loadHint(ex.id, b.key, undefined, "expand");
   };
 
   /** Zamiana ćwiczenia w trakcie treningu (np. zajęta maszyna) - serie zostają, ciężary do uzupełnienia (WF-26). */
@@ -175,14 +192,17 @@ export function useWorkout() {
     setBlock(b.key, {
       exercise: ex.id, name: ex.name, target: `zamiast: ${shortName(b.name)} · ${b.target}`,
       hint: undefined, note: undefined, suggestion: null,
-      sets: b.sets.map((s) => ({ ...s, weight: "" })),
+      sets: b.sets.map((s) => ({ ...s, weight: "", auto: true })),
     });
-    loadHint(ex.id, b.key, b.repsMin ? { reps_min: b.repsMin, reps_max: b.repsMax, rir: b.targetRir } : undefined);
+    loadHint(ex.id, b.key, b.repsMin ? { reps_min: b.repsMin, reps_max: b.repsMax, rir: b.targetRir } : undefined, "plan");
   };
 
   const completeSet = (b: Block, s: SetRow, index: number) => {
     unlockAudio();
-    if (s.done) return updateSet(b.key, s.key, { done: false });
+    if (s.done) {
+      if (isAccidentalUndo(s)) return;   // drugie dotknięcie tuż po zaliczeniu - nie cofamy serii
+      return updateSet(b.key, s.key, { done: false });
+    }
     if (numOrNull(s.weight) === null || !numOrNull(s.reps)) return setError("Uzupełnij ciężar i powtórzenia serii.");
     setError(null);
     setDraft((d) => ({ ...d, blocks: d.blocks.map((x) => (x.key === b.key ? completeInBlock(x, s.key) : x)) }));
@@ -198,7 +218,7 @@ export function useWorkout() {
     const resetReps = sg.action === "increase" || sg.action === "decrease";
     setBlock(b.key, {
       sets: b.sets.map((x) => (x.done || x.warmup ? x : {
-        ...x, weight: String(sg.weight), reps: resetReps ? String(sg.reps_min) : x.reps,
+        ...x, weight: String(sg.weight), reps: resetReps ? String(sg.reps_min) : x.reps, auto: false,
       })),
     });
   };
@@ -225,8 +245,14 @@ export function useWorkout() {
   const tonnage = tonnageOf(done);
   const totalSets = draft.blocks.reduce((n, b) => n + b.sets.length, 0);
 
-  const save = async () => {
+  const unticked = useMemo(() => untickedFilled(draft), [draft]);
+
+  /** Zapis treningu. Niezaliczone serie nie są zapisywane - chyba że `includeUnticked` (opcja „Zalicz i zapisz”). */
+  const save = async (options: { includeUnticked?: boolean } = {}) => {
     setError(null);
+    const source = options.includeUnticked ? completeFilled(draft) : draft;
+    const done = completedSets(source);
+    const tonnage = tonnageOf(done);
     if (!done.length) return setError("Zalicz co najmniej jedną serię.");
     const hr = numOrNull(draft.hr);
     if (hr !== null && (hr < 30 || hr > 230)) return setError("Tętno poza zakresem 30-230.");
@@ -259,7 +285,7 @@ export function useWorkout() {
   };
 
   return {
-    exercises, plans, plan, prefs, records, scale, draft, setBlockScale, sharing, summary, error, saving, done, tonnage, totalSets,
+    exercises, plans, plan, prefs, records, scale, draft, setBlockScale, sharing, summary, error, saving, done, tonnage, totalSets, unticked,
     isBarbell, setError, setSummary, setTimer, setField, setBlock, updateSet, removeBlock, moveBlock, addSet,
     removeSet, confirmReplace, loadDay, loadSession, addExercise, swapExercise, completeSet, applySuggestion, addWarmup, reset, save,
   };

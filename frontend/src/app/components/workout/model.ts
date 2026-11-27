@@ -18,7 +18,15 @@ export const SCALE_INFO: Record<Scale, { label: string; short: string; help: str
 };
 
 // effort = ocena wysiłku w skali wybranej w profilu: RIR (powtórzenia w zapasie) albo RPE
-export type SetRow = { key: string; weight: string; reps: string; effort: string; warmup: boolean; done: boolean };
+// auto = wartości wpisane przez aplikację (z planu), jeszcze nieruszane - można je zastąpić wynikiem z ostatniego treningu
+// doneAt = chwila zaliczenia - chroni przed przypadkowym cofnięciem przy podwójnym dotknięciu
+export type SetRow = {
+  key: string; weight: string; reps: string; effort: string; warmup: boolean; done: boolean;
+  auto?: boolean; doneAt?: number;
+};
+
+/** Seria z poprzedniego treningu (odpowiedź /api/sessions/last-for-exercise/). */
+export type LastSet = { weight: number; reps: number; is_warmup?: boolean };
 
 export type Block = {
   key: string; exercise: number; name: string; target: string; rest: number; hint?: string; sets: SetRow[];
@@ -92,17 +100,66 @@ export function convertEffort(value: string, from: Scale, to: Scale): string {
  * Zaliczenie serii w bloku. Ciężar zaliczonej serii roboczej trafia do kolejnych, jeszcze pustych
  * serii roboczych tego ćwiczenia - wpisuje się go raz, a nie przy każdej serii.
  */
-export function completeInBlock(block: Block, setKey: string): Block {
+export function completeInBlock(block: Block, setKey: string, now = Date.now()): Block {
   const index = block.sets.findIndex((x) => x.key === setKey);
   const done = block.sets[index];
   if (!done) return block;
   return {
     ...block,
     sets: block.sets.map((x, j) => {
-      if (j === index) return { ...x, done: true };
-      if (j > index && !done.warmup && !x.done && !x.warmup && x.weight.trim() === "") return { ...x, weight: done.weight };
+      if (j === index) return { ...x, done: true, auto: false, doneAt: now };
+      if (j > index && !done.warmup && !x.done && !x.warmup && x.weight.trim() === "") return { ...x, weight: done.weight, auto: false };
       return x;
     }),
+  };
+}
+
+/** Okno, w którym ponowne dotknięcie „Zalicz” jest traktowane jako przypadkowe i nie cofa zaliczenia. */
+export const UNDO_GUARD_MS = 1500;
+export const isAccidentalUndo = (s: SetRow, now = Date.now()) => s.done && now - (s.doneAt ?? 0) < UNDO_GUARD_MS;
+
+/**
+ * Ciężar i powtórzenia z ostatniego wykonania ćwiczenia (np. 36×8, choć w planie jest 35×8).
+ * Zastępują tylko wartości wpisane automatycznie z planu - to, co użytkownik zmienił sam, zostaje.
+ * Kolejne serie robocze dostają kolejne serie z poprzedniego treningu (nadmiarowe - ostatnią z nich).
+ * `expand` - ćwiczenie dodane ręcznie z jedną pustą serią dostaje tyle serii, ile było ostatnio.
+ */
+export function prefillFromLast(block: Block, last: LastSet[], expand = false): Block {
+  const work = last.filter((s) => !s.is_warmup && s.reps > 0);
+  if (!work.length) return block;
+  const untouched = block.sets.every((s) => s.auto && !s.done && !s.warmup);
+  if (expand && untouched) {
+    return { ...block, sets: work.map((s) => row(String(s.weight), String(s.reps))) };
+  }
+  let i = 0;
+  return {
+    ...block,
+    sets: block.sets.map((s) => {
+      if (s.warmup) return s;
+      const src = work[Math.min(i++, work.length - 1)];
+      return s.auto && !s.done ? { ...s, weight: String(src.weight), reps: String(src.reps), auto: false } : s;
+    }),
+  };
+}
+
+/** Serie robocze z wpisanym ciężarem i powtórzeniami, ale niezaliczone - przy zapisie by przepadły. */
+export function untickedFilled(draft: Draft): { block: Block; count: number }[] {
+  return draft.blocks
+    .map((block) => ({
+      block,
+      count: block.sets.filter((s) => !s.done && !s.warmup && numOrNull(s.weight) !== null && (numOrNull(s.reps) ?? 0) > 0).length,
+    }))
+    .filter((x) => x.count > 0);
+}
+
+/** Zalicza wszystkie wypełnione serie (opcja „Zalicz i zapisz”). */
+export function completeFilled(draft: Draft): Draft {
+  return {
+    ...draft,
+    blocks: draft.blocks.map((b) => ({
+      ...b,
+      sets: b.sets.map((s) => (!s.done && numOrNull(s.weight) !== null && (numOrNull(s.reps) ?? 0) > 0 ? { ...s, done: true } : s)),
+    })),
   };
 }
 
@@ -118,7 +175,7 @@ export function blocksFromDay(day: PlanDay, defaultRest: number): Block[] {
     repsMin: e.target_reps, repsMax: e.target_reps_max ?? null, targetRir: e.target_rir ?? null,
     rest: e.rest_seconds || defaultRest,
     sets: Array.from({ length: e.target_sets }, () =>
-      row(e.calculated_weight != null ? String(e.calculated_weight) : "", String(e.target_reps))),
+      row(e.calculated_weight != null ? String(e.calculated_weight) : "", String(e.target_reps), { auto: true })),
   }));
 }
 

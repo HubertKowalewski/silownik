@@ -10,14 +10,17 @@ Na tablicy nie są pokazywane notatki ani tętno - tylko ćwiczenia, serie roboc
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import datetime, time, timedelta
 
 from django.contrib.auth.models import User
 from django.db.models import Count, Exists, OuterRef, Q
+from django.utils import timezone
 
 from .avatars import avatar_url
-from .models import Follow, Kudos, Notification, WorkoutSession
+from .models import ExerciseSet, Follow, Kudos, Notification, WorkoutSession
 
 FEED_PAGE = 20
+PERIODS = ('today', 'week', 'month')   # filtr okresu na tablicy: dziś, ten tydzień, ten miesiąc
 
 
 # --- obserwowanie ------------------------------------------------------------
@@ -83,14 +86,33 @@ def can_see_session(viewer, session) -> bool:
     return visible_sessions(viewer).filter(pk=session.pk).exists()
 
 
-def feed(viewer, tab='all', before=None, owner=None):
-    """Strona tablicy (od najnowszych). tab: 'all' - wszystko, co widzę; 'following' - tylko obserwowani."""
+def period_start(period: str | None, now=None):
+    """Początek okresu w czasie lokalnym: dziś od północy, tydzień od poniedziałku, miesiąc od 1. dnia."""
+    if period not in PERIODS:
+        return None
+    today = timezone.localdate(now)
+    first = {'today': today, 'week': today - timedelta(days=today.weekday()), 'month': today.replace(day=1)}[period]
+    return timezone.make_aware(datetime.combine(first, time.min))
+
+
+def feed(viewer, tab='all', before=None, owner=None, muscle=None, period=None):
+    """Strona tablicy (od najnowszych). tab: 'all' - wszystko, co widzę; 'following' - tylko obserwowani.
+
+    Filtry: `muscle` - tylko treningi z serią roboczą na daną partię mięśni (np. „Nogi”),
+    `period` - 'today' / 'week' / 'month'. Warunki widoczności zawsze pochodzą z visible_sessions().
+    """
     owners = None
     if owner is not None:
         owners = [owner.id]
     elif tab == 'following':
         owners = following_ids(viewer)
     qs = visible_sessions(viewer, owners)
+    if muscle:
+        qs = qs.filter(Exists(ExerciseSet.objects.filter(session=OuterRef('pk'), is_warmup=False,
+                                                         exercise__muscle_group=muscle)))
+    start = period_start(period)
+    if start:
+        qs = qs.filter(date_completed__gte=start)
     if before:
         # kursor (data, id): treningi z identyczną godziną na granicy stron nie znikają
         when, last_id = before

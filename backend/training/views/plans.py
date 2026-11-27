@@ -1,7 +1,6 @@
 """Plany: tworzenie, szablony, dobór, klonowanie, konsultacje (WF-08 - WF-22, WF-39, WF-40)."""
 
 from django.db import transaction
-from django.db.models import Count, Q
 from django.http import Http404
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -13,11 +12,7 @@ from rest_framework.views import APIView
 from .. import analytics
 from ..models import (
     ContentReport,
-    Exercise,
-    LoadType,
     PlanComment,
-    PlanDay,
-    PlanExercise,
     WorkoutPlan,
 )
 from ..moderation import author_of, has_open_report
@@ -32,38 +27,6 @@ from .common import ensure_profiles, notify
 # =============================================================================
 #  PLANY: tworzenie, dobór, klonowanie, konsultacje (WF-08 - WF-22)
 # =============================================================================
-
-
-
-def with_details(qs):
-    """Plan z jednostkami, ćwiczeniami i licznikami - stała liczba zapytań niezależnie od wielkości planu."""
-    return (qs.select_related('creator', 'parent_plan__creator')
-            .prefetch_related('days__exercises__exercise')
-            .annotate(n_forks=Count('forks', distinct=True),
-                      n_exercises=Count('exercises', distinct=True),
-                      n_comments=Count('comments', filter=Q(comments__is_hidden=False), distinct=True)))
-
-
-COPIED_ITEM_FIELDS = ('exercise_id', 'order', 'target_sets', 'target_reps', 'target_reps_max', 'target_rir',
-                      'load_type', 'load_value', 'rest_seconds', 'notes')
-
-
-def copy_plan(source, owner, item_overrides=None, **plan_fields):
-    """Kopiuje plan wraz z jednostkami i pozycjami jako nowy, prywatny plan użytkownika `owner`.
-
-    `item_overrides(item) -> dict` pozwala podmienić pola pozycji (np. ćwiczenie i ciężar przy klonowaniu
-    cudzego planu - WF-17); bez niego powstaje wierna kopia (duplikowanie własnego planu - WF-11).
-    """
-    copy = WorkoutPlan.objects.create(
-        title=f'{source.title} (kopia)'[:150], creator=owner, description=source.description, is_public=False,
-        goal=source.goal, level=source.level, days_per_week=source.days_per_week,
-        duration_weeks=source.duration_weeks, required_equipment=source.required_equipment, **plan_fields)
-    for day in source.days.all():
-        new_day = PlanDay.objects.create(plan=copy, week=day.week, order=day.order, name=day.name)
-        PlanExercise.objects.bulk_create([PlanExercise(plan=copy, day=new_day, **{
-            field: getattr(item, field) for field in COPIED_ITEM_FIELDS
-        } | (item_overrides(item) if item_overrides else {})) for item in day.exercises.all()])
-    return copy
 
 
 
@@ -87,43 +50,25 @@ class WorkoutPlanViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         if getattr(self, 'swagger_fake_view', False):  # generowanie dokumentacji API - brak użytkownika
-            return self.serializer_class.Meta.model.objects.none()
-        user = self.request.user
-        qs = with_details(WorkoutPlan.objects.all())
-        visible = Q(creator=user) | Q(is_public=True, is_hidden=False)
-        scope = self.request.query_params.get('scope')
-        if scope == 'mine':
-            qs = qs.filter(creator=user)
-        elif scope == 'public':
-            qs = qs.filter(is_public=True, is_hidden=False)
-        else:
-            qs = qs.filter(visible)
+            return WorkoutPlan.objects.none()
         params = self.request.query_params
-        if params.get('search'):
-            qs = qs.filter(Q(title__icontains=params['search']) | Q(description__icontains=params['search']))
-        for field in ('goal', 'level'):
-            if params.get(field):
-                qs = qs.filter(**{field: params[field]})
-        if params.get('days', '').isdigit():
-            qs = qs.filter(days_per_week=int(params['days']))
-        plans = qs.distinct().order_by('-created_at')
+        plans = (WorkoutPlan.objects.with_details()
+                 .for_scope(self.request.user, params.get('scope'))
+                 .search(text=params.get('search', ''), goal=params.get('goal', ''), level=params.get('level', ''),
+                         days=int(params['days']) if params.get('days', '').isdigit() else None)
+                 .distinct().order_by('-created_at'))
         if params.get('equipment'):
-            allowed = set(params['equipment'].split(','))
-            plans = [p for p in plans if set(p.required_equipment or []) <= allowed]
+            allowed = params['equipment'].split(',')
+            plans = [p for p in plans if p.fits_equipment(allowed)]
         return plans
 
     def _assert_owner(self, plan):
-        if plan.creator_id != self.request.user.id:
+        if not plan.is_owned_by(self.request.user):
             raise PermissionDenied('To nie jest Twój plan.')
 
-    def _can_view(self, plan):
-        user = self.request.user
-        return (plan.creator_id == user.id or (plan.is_public and (not plan.is_hidden or user.is_staff))
-                or plan.forks.filter(creator=user).exists())
-
     def get_object(self):
-        plan = with_details(WorkoutPlan.objects.filter(pk=self.kwargs['pk'])).first()
-        if not plan or not self._can_view(plan):
+        plan = WorkoutPlan.objects.filter(pk=self.kwargs['pk']).with_details().first()
+        if not plan or not plan.can_be_viewed_by(self.request.user):
             raise Http404
         return plan
 
@@ -152,7 +97,7 @@ class WorkoutPlanViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def recommended(self, request):
         ensure_profiles(request.user)
-        plans = (WorkoutPlan.objects.filter(is_public=True, is_hidden=False)
+        plans = (WorkoutPlan.objects.public()
                  .exclude(creator=request.user).select_related('creator')
                  .prefetch_related('days__exercises__exercise', 'exercises__exercise__stressed_areas'))
         ranked = []
@@ -174,40 +119,20 @@ class WorkoutPlanViewSet(viewsets.ModelViewSet):
         return Response({'items': analytics.scale_plan_for(request.user, plan), **match})
 
     @action(detail=True, methods=['post'], url_path='fork')
-    @transaction.atomic
     def fork_plan(self, request, pk=None):
         target = self.get_object()
-        if target.creator_id == request.user.id:
-            return Response({'detail': 'Nie możesz sklonować własnego planu.'}, status=400)
-        if not target.is_public:
-            return Response({'detail': 'Plan nie jest publiczny.'}, status=404)
-
-        substitutions = request.data.get('substitutions') or {}
-        valid_ids = {str(i) for i in target.exercises.values_list('id', flat=True)}
-        substitutions = {k: v for k, v in substitutions.items()
-                         if k in valid_ids and Exercise.objects.filter(pk=v).exists()}
-        scaled = {row['plan_exercise_id']: row
-                  for row in analytics.scale_plan_for(request.user, target, substitutions)}
-
-        def scaled_load(item):
-            row = scaled[item.id]
-            return {
-                'exercise_id': row['exercise_id'],
-                # pozycje w kg otrzymują ciężar przeliczony dla odbiorcy
-                'load_value': (row['suggested_weight']
-                               if item.load_type == LoadType.KG and row['suggested_weight'] else item.load_value),
-                'calculated_weight': row['suggested_weight'], 'needs_calibration': row['needs_calibration'],
-            }
-
-        forked = copy_plan(target, request.user, item_overrides=scaled_load, parent_plan=target,
-                           share_progress_with_author=bool(request.data.get('share_progress')))
+        error = target.fork_error(request.user)
+        if error:
+            return Response({'detail': error}, status=400 if target.is_owned_by(request.user) else 404)
+        forked, scaled = target.fork_for(request.user, request.data.get('substitutions') or {},
+                                         share_progress=request.data.get('share_progress'))
         notify(target.creator, f'{request.user.username} sklonował Twój plan „{target.title}”.',
                f'/plany/{target.id}')
         return Response({
             'message': 'Plan został sklonowany i dostosowany do Twoich możliwości.',
             'forked_plan_id': forked.id,
             'plan': WorkoutPlanSerializer(forked, context={'request': request}).data,
-            'scaled_exercises_data': list(scaled.values()),
+            'scaled_exercises_data': scaled,
         }, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
@@ -216,7 +141,7 @@ class WorkoutPlanViewSet(viewsets.ModelViewSet):
         """Kopia własnego planu, np. jako punkt wyjścia do kolejnego mezocyklu (WF-11)."""
         source = self.get_object()
         self._assert_owner(source)
-        copy = copy_plan(source, request.user)
+        copy = source.copy_to(request.user)
         analytics.recalculate_plan(copy, request.user)
         return Response(WorkoutPlanSerializer(copy, context={'request': request}).data, status=201)
 
@@ -256,7 +181,7 @@ class WorkoutPlanViewSet(viewsets.ModelViewSet):
     def comments(self, request, pk=None):
         plan = self.get_object()
         # wątek konsultacji prowadzony jest przy planie oryginalnym
-        thread_plan = plan.parent_plan if plan.parent_plan_id and plan.creator_id == request.user.id else plan
+        thread_plan = plan.consultation_thread(request.user)
         if request.method == 'GET':
             qs = thread_plan.comments.filter(is_hidden=False).select_related('author__profile', 'plan')
             return Response({'plan_id': thread_plan.id, 'plan_title': thread_plan.title,
@@ -268,7 +193,7 @@ class WorkoutPlanViewSet(viewsets.ModelViewSet):
             raise ValidationError({'parent': 'Odpowiedź musi dotyczyć tego samego wątku.'})
         comment = serializer.save(plan=thread_plan, author=request.user)
         url = f'/plany/{thread_plan.id}'
-        if thread_plan.creator_id != request.user.id:
+        if not thread_plan.is_owned_by(request.user):
             notify(thread_plan.creator, f'Nowe pytanie do planu „{thread_plan.title}” od {request.user.username}.', url)
         if parent and parent.author_id != request.user.id:
             notify(parent.author, f'{request.user.username} odpowiedział w wątku planu „{thread_plan.title}”.', url)

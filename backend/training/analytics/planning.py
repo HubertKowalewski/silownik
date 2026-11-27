@@ -12,6 +12,14 @@ LEVEL_ORDER = ['beginner', 'intermediate', 'advanced']
 
 # --- SKALOWANIE PRZY KLONOWANIU (WF-17, WF-18) --------------------------------
 
+SOURCE_LABELS = {'test': 'z testu siły', 'manual': 'wpis ręczny', 'estimate': 'szacunek z treningów'}
+
+
+def _num(value: float) -> str:
+    """Liczba w polskim zapisie, np. 72,5."""
+    return f'{value:g}'.replace('.', ',')
+
+
 def scale_plan_for(user, plan: WorkoutPlan, substitutions: dict | None = None) -> list[dict]:
     """Przelicza obciążenia planu na możliwości użytkownika.
 
@@ -32,23 +40,23 @@ def scale_plan_for(user, plan: WorkoutPlan, substitutions: dict | None = None) -
         weight, basis, needs_calibration = None, '', False
 
         if item.load_type == LoadType.RPE:
-            basis = f'RPE {item.load_value:g} - dobór ciężaru w trakcie treningu'
+            basis = f'RPE {_num(item.load_value)} - dobór ciężaru w trakcie treningu'
         elif item.load_type == LoadType.PERCENT:
             if user_1rm > 0:
                 weight = round_down(user_1rm * item.load_value / 100, increment)
-                basis = f'{item.load_value:g}% z 1RM {user_1rm:g} kg ({source})'
+                basis = f'{_num(item.load_value)}% z 1RM {_num(user_1rm)} kg ({SOURCE_LABELS.get(source, source)})'
             else:
                 needs_calibration = True
                 basis = 'brak 1RM - wykonaj ćwiczenie testowe'
         elif plan.creator_id == user.id and exercise.id == item.exercise_id:
             # własny plan w kg: ciężar podany przez autora jest jego ciężarem roboczym
             weight = item.load_value
-            basis = f'{item.load_value:g} kg wg planu'
+            basis = f'{_num(item.load_value)} kg wg planu'
         else:  # kg w cudzym planie
             author_1rm, _ = current_1rm(plan.creator, item.exercise_id)
             if user_1rm > 0 and author_1rm > 0:
                 weight = round_down(item.load_value * user_1rm / author_1rm, increment)
-                basis = f'{item.load_value:g} kg x (1RM {user_1rm:g} / 1RM autora {author_1rm:g})'
+                basis = f'{_num(item.load_value)} kg × (1RM {_num(user_1rm)} / 1RM autora {_num(author_1rm)})'
             else:
                 needs_calibration = True
                 basis = 'brak 1RM do przeliczenia - wykonaj ćwiczenie testowe'

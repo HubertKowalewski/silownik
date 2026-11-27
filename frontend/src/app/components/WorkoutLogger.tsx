@@ -8,9 +8,9 @@
 // Logika: workout/useWorkout.ts, model danych: workout/model.ts.
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
-import { Clock, Dumbbell, Globe, Lock, Save, Timer } from "lucide-react";
+import { AlertTriangle, Clock, Dumbbell, Globe, Lock, Save, Timer } from "lucide-react";
 import { trainingApi, errorText } from "../../lib/api";
-import { fmtDateTime, fmtKg } from "../../lib/format";
+import { fmtDateTime, fmtKg, plural } from "../../lib/format";
 import { useWakeLock } from "../../lib/hooks";
 import { ErrorText, ExercisePicker, Field, Page } from "./common";
 import { RestTimer, startTimer, unlockAudio } from "./RestTimer";
@@ -20,6 +20,7 @@ import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
 import { Switch } from "./ui/switch";
 import { ExerciseBlockCard } from "./workout/ExerciseBlockCard";
+import { shortName } from "./workout/model";
 import { Elapsed, ManualRest, PlanDayPicker } from "./workout/StartPanels";
 import { useWorkout } from "./workout/useWorkout";
 import { WorkoutSummary } from "./workout/WorkoutSummary";
@@ -29,6 +30,14 @@ export function WorkoutLogger() {
   const { draft, plans } = w;
   const [params, setParams] = useSearchParams();
   const [manualRest, setManualRest] = useState(false);
+  // pytanie przy zapisie, gdy część wypełnionych serii nie jest zaliczona (przepadłyby bez ostrzeżenia)
+  const [askUnticked, setAskUnticked] = useState(false);
+  useEffect(() => { if (!w.unticked.length) setAskUnticked(false); }, [w.unticked.length]);
+  const onSave = () => {
+    if (w.unticked.length && !askUnticked) return setAskUnticked(true);
+    setAskUnticked(false);
+    void w.save();
+  };
   useWakeLock(draft.blocks.length > 0 && !draft.editingId);
 
   // wejście z innych ekranów: ?plan=&day= (start jednostki), ?edit= / ?repeat= (z historii)
@@ -137,9 +146,33 @@ export function WorkoutLogger() {
       )}
 
       <ErrorText>{w.error}</ErrorText>
+      {active && askUnticked && w.unticked.length > 0 && (
+        <Card className="border-warning/60">
+          <CardContent className="space-y-3 pt-6">
+            <p className="flex items-start gap-2 text-sm font-medium">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+              Te serie mają wpisany ciężar i powtórzenia, ale nie są zaliczone - bez zaliczenia nie zostaną zapisane:
+            </p>
+            <ul className="list-disc space-y-0.5 pl-6 text-sm">
+              {w.unticked.map(({ block, count }) => (
+                <li key={block.key}>{shortName(block.name)}: {plural(count, "seria", "serie", "serii")}</li>
+              ))}
+            </ul>
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={w.saving} onClick={() => { setAskUnticked(false); void w.save({ includeUnticked: true }); }}>
+                Zalicz je i zapisz
+              </Button>
+              <Button variant="outline" disabled={w.saving} onClick={() => { setAskUnticked(false); void w.save(); }}>
+                Zapisz bez nich
+              </Button>
+              <Button variant="ghost" onClick={() => setAskUnticked(false)}>Wróć</Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
       {active && (
         <div className={draft.timer ? "pb-24" : ""}>
-          <Button onClick={w.save} disabled={w.saving}>
+          <Button onClick={onSave} disabled={w.saving}>
             <Save className="mr-2 h-4 w-4" /> {draft.editingId ? "Zapisz zmiany" : "Zakończ i zapisz"}
           </Button>
         </div>

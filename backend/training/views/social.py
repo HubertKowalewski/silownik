@@ -30,14 +30,18 @@ def _active_user(username):
 
 
 class FeedAPIView(APIView):
-    """Tablica: ?tab=all (wszystko, co widzę) albo ?tab=following (tylko obserwowani); ?before=<data> - kolejna strona."""
+    """Tablica: ?tab=all (wszystko, co widzę) albo ?tab=following (tylko obserwowani); ?before=<data> - kolejna strona.
+    Filtry: ?muscle=<partia mięśni, np. Nogi> i ?period=today|week|month."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        tab = request.query_params.get('tab', 'all')
+        params = request.query_params
+        tab = params.get('tab', 'all')
         if tab not in ('all', 'following'):
             tab = 'all'
-        return Response(social.feed(request.user, tab=tab, before=_before(request)))
+        muscle = (params.get('muscle') or '').strip()[:50] or None
+        return Response(social.feed(request.user, tab=tab, before=_before(request), muscle=muscle,
+                                    period=params.get('period')))
 
 
 class UserWorkoutsAPIView(APIView):

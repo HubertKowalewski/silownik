@@ -2,10 +2,11 @@
 // obserwujący). Zasady widoczności - backend/training/social.py.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { Globe, Loader2, Lock, Search, UserRound, Users } from "lucide-react";
-import { errorText, FeedItem, Person, trainingApi } from "../../../lib/api";
+import { Filter, Globe, Loader2, Lock, Search, UserRound, Users, X } from "lucide-react";
+import { errorText, FeedFilters, FeedItem, Person, trainingApi } from "../../../lib/api";
+import { useMeta } from "../../../lib/hooks";
 import { Avatar } from "../Avatar";
-import { ErrorText, Page } from "../common";
+import { ErrorText, NativeSelect, Page } from "../common";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card, CardContent } from "../ui/card";
@@ -15,7 +16,37 @@ import { FollowButton } from "./FollowButton";
 
 type Tab = "all" | "following" | "people";
 
-function Feed({ tab }: { tab: "all" | "following" }) {
+const PERIODS: { value: NonNullable<FeedFilters["period"]>; label: string }[] = [
+  { value: "", label: "Cały czas" }, { value: "today", label: "Dziś" },
+  { value: "week", label: "Ten tydzień" }, { value: "month", label: "Ten miesiąc" },
+];
+
+/** Filtry tablicy: partia mięśni (z bazy ćwiczeń) i okres. Zapisane w adresie, więc przetrwają powrót z profilu. */
+function FeedFilterBar({ filters, onChange }: { filters: FeedFilters; onChange: (f: FeedFilters) => void }) {
+  const meta = useMeta();
+  const active = !!(filters.muscle || filters.period);
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Filter className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <NativeSelect className="h-9 min-w-0 flex-1 basis-36" aria-label="Partia mięśni" value={filters.muscle ?? ""}
+        onChange={(e) => onChange({ ...filters, muscle: e.target.value })}>
+        <option value="">Wszystkie partie</option>
+        {meta?.muscle_groups.map((m) => <option key={m} value={m}>{m}</option>)}
+      </NativeSelect>
+      <NativeSelect className="h-9 min-w-0 flex-1 basis-32" aria-label="Okres" value={filters.period ?? ""}
+        onChange={(e) => onChange({ ...filters, period: e.target.value as FeedFilters["period"] })}>
+        {PERIODS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+      </NativeSelect>
+      {active && (
+        <Button variant="ghost" size="sm" className="h-9 px-2" onClick={() => onChange({})}>
+          <X className="mr-1 h-4 w-4" /> Wyczyść
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function Feed({ tab, filters, onClear }: { tab: "all" | "following"; filters: FeedFilters; onClear: () => void }) {
   const [items, setItems] = useState<FeedItem[] | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -25,7 +56,7 @@ function Feed({ tab }: { tab: "all" | "following" }) {
     setLoading(true);
     setError(null);
     try {
-      const page = await trainingApi.feed(tab, before);
+      const page = await trainingApi.feed(tab, before, filters);
       setItems((prev) => (before && prev ? [...prev, ...page.results] : page.results));
       setNext(page.next);
     } catch (e) {
@@ -33,7 +64,7 @@ function Feed({ tab }: { tab: "all" | "following" }) {
     } finally {
       setLoading(false);
     }
-  }, [tab]);
+  }, [tab, filters.muscle, filters.period]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { void load(null); }, [load]);
 
@@ -44,7 +75,12 @@ function Feed({ tab }: { tab: "all" | "following" }) {
       <Card>
         <CardContent className="space-y-3 py-8 text-center">
           <Users className="mx-auto h-10 w-10 text-primary/60" />
-          {tab === "following" ? (
+          {filters.muscle || filters.period ? (
+            <>
+              <p className="font-medium">Brak treningów dla wybranych filtrów</p>
+              <Button variant="outline" size="sm" onClick={onClear}>Wyczyść filtry</Button>
+            </>
+          ) : tab === "following" ? (
             <>
               <p className="font-medium">Brak treningów od obserwowanych osób</p>
               <p className="text-sm text-muted-foreground">Znajdź znajomych w zakładce „Ludzie” i zacznij ich obserwować.</p>
@@ -150,6 +186,18 @@ function People() {
 export function CommunityPage() {
   const [params, setParams] = useSearchParams();
   const tab = (["all", "following", "people"].includes(params.get("tab") ?? "") ? params.get("tab") : "all") as Tab;
+  const period = params.get("period");
+  const filters: FeedFilters = {
+    muscle: params.get("muscle") ?? "",
+    period: period === "today" || period === "week" || period === "month" ? period : "",
+  };
+  const setFilters = (f: FeedFilters) => {
+    const next: Record<string, string> = {};
+    if (tab !== "all") next.tab = tab;
+    if (f.muscle) next.muscle = f.muscle;
+    if (f.period) next.period = f.period;
+    setParams(next, { replace: true });
+  };
   const [profilePublic, setProfilePublic] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -169,14 +217,26 @@ export function CommunityPage() {
           </span>
         </p>
       )}
-      <Tabs value={tab} onValueChange={(v) => setParams(v === "all" ? {} : { tab: v }, { replace: true })}>
+      <Tabs value={tab} onValueChange={(v) => {
+        const next: Record<string, string> = v === "all" ? {} : { tab: v };
+        if (v !== "people") {   // filtry tablicy zostają przy przełączaniu Wszystkie / Obserwowani
+          if (filters.muscle) next.muscle = filters.muscle;
+          if (filters.period) next.period = filters.period;
+        }
+        setParams(next, { replace: true });
+      }}>
         <TabsList className="w-full">
           <TabsTrigger value="all"><Globe className="mr-1 h-4 w-4 sm:mr-2" /> Wszystkie</TabsTrigger>
           <TabsTrigger value="following"><Users className="mr-1 h-4 w-4 sm:mr-2" /> Obserwowani</TabsTrigger>
           <TabsTrigger value="people"><UserRound className="mr-1 h-4 w-4 sm:mr-2" /> Ludzie</TabsTrigger>
         </TabsList>
-        <TabsContent value="all" className="mt-4">{tab === "all" && <Feed tab="all" />}</TabsContent>
-        <TabsContent value="following" className="mt-4">{tab === "following" && <Feed tab="following" />}</TabsContent>
+        {tab !== "people" && <div className="mt-4"><FeedFilterBar filters={filters} onChange={setFilters} /></div>}
+        <TabsContent value="all" className="mt-4">
+          {tab === "all" && <Feed tab="all" filters={filters} onClear={() => setFilters({})} />}
+        </TabsContent>
+        <TabsContent value="following" className="mt-4">
+          {tab === "following" && <Feed tab="following" filters={filters} onClear={() => setFilters({})} />}
+        </TabsContent>
         <TabsContent value="people" className="mt-4">{tab === "people" && <People />}</TabsContent>
       </Tabs>
       </div>

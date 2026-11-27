@@ -1,5 +1,6 @@
 // Jeden wiersz serii: ciężar, powtórzenia, RIR/RPE, rozgrzewka, zaliczenie oraz podpowiedzi
 // (szacowane 1RM, % maksimum, talerze na gryf).
+import { useEffect, useState } from "react";
 import { Check, X } from "lucide-react";
 import { fmtKg, numOrNull } from "../../../lib/format";
 import { platesText } from "../../../lib/gym";
@@ -26,6 +27,25 @@ export function SetRowEditor({ set: s, index, scale, oneRm, barbell, canRemove, 
   const e1 = estimate1RM(w, r, s.warmup, rir);
   const pct = oneRm && w ? Math.round((w / oneRm) * 100) : null;
   const plates = w && barbell ? platesText(w) : "";
+  // krzyżyk leży tuż obok „Zalicz” - pierwsze dotknięcie tylko pyta, seria znika dopiero po potwierdzeniu
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (!confirming) return;
+    const t = setTimeout(() => setConfirming(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirming]);
+
+  if (confirming) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-md bg-destructive/10 px-2 py-1.5 text-sm">
+        <span>Usunąć serię {s.warmup ? "rozgrzewkową" : index + 1}{s.weight ? ` (${s.weight} kg × ${s.reps || "?"})` : ""}?</span>
+        <span className="flex shrink-0 gap-1">
+          <Button size="sm" variant="destructive" className="h-8" onClick={() => { setConfirming(false); onRemove(); }}>Usuń</Button>
+          <Button size="sm" variant="ghost" className="h-8" onClick={() => setConfirming(false)}>Nie</Button>
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div className={`rounded-md px-1 py-1 ${s.done ? "bg-primary/10" : ""}`}>
@@ -46,7 +66,8 @@ export function SetRowEditor({ set: s, index, scale, oneRm, barbell, canRemove, 
           <Check className="h-5 w-5" />
         </Button>
         {canRemove && !s.done
-          ? <button type="button" className="text-muted-foreground hover:text-destructive" aria-label="Usuń serię" onClick={onRemove}>
+          ? <button type="button" className="text-muted-foreground hover:text-destructive" aria-label="Usuń serię"
+              onClick={() => (s.weight.trim() || s.reps.trim() ? setConfirming(true) : onRemove())}>
               <X className="h-4 w-4" />
             </button>
           : <span />}

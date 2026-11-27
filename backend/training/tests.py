@@ -1345,3 +1345,86 @@ class SpolecznoscTest(TestCase):
         self.assertEqual((len(druga['results']), druga['next']), (5, None))
         ids = [i['id'] for i in pierwsza['results'] + druga['results']]
         self.assertEqual(len(set(ids)), 25)                                               # bez braków i powtórzeń
+
+
+class FiltryTablicyTest(TestCase):
+    """Filtry tablicy w Społeczności: partia mięśni i okres (training/social.py)."""
+
+    def setUp(self):
+        self.adam, self.ewa = klient('adam'), klient('ewa')
+        self.adam.put('/api/profile/', {'profile_public': True}, format='json')
+        self.nogi, self.plecy = cwiczenie('Przysiad F', 'Nogi'), cwiczenie('Wiosłowanie F', 'Plecy')
+
+    def tablica(self, **filtry):
+        query = '&'.join(f'{k}={v}' for k, v in filtry.items())
+        return [i['id'] for i in self.ewa.get(f'/api/feed/?tab=all&{query}').json()['results']]
+
+    def test_partia_miesni_i_okres(self):
+        dzis_nogi = sesja(self.adam, self.nogi, [(100, 5)]).json()['id']
+        stary_nogi = sesja(self.adam, self.nogi, [(90, 5)], dni_temu=40).json()['id']
+        dzis_plecy = sesja(self.adam, self.plecy, [(60, 8)]).json()['id']
+        self.assertEqual(self.tablica(muscle='Nogi'), [dzis_nogi, stary_nogi])
+        self.assertEqual(self.tablica(muscle='Plecy'), [dzis_plecy])
+        self.assertEqual(set(self.tablica(period='today')), {dzis_nogi, dzis_plecy})
+        self.assertEqual(self.tablica(muscle='Nogi', period='month'), [dzis_nogi])
+        self.assertEqual(len(self.tablica(period='nieznany')), 3)   # nieznana wartość = bez filtra
+
+    def test_rozgrzewka_nie_liczy_sie_do_partii(self):
+        r = self.adam.post('/api/sessions/', {'sets': [
+            {'exercise': self.nogi.id, 'set_number': 1, 'weight': 40, 'reps': 10, 'is_warmup': True},
+            {'exercise': self.plecy.id, 'set_number': 1, 'weight': 60, 'reps': 8}]}, format='json')
+        self.assertEqual(self.tablica(muscle='Nogi'), [])
+        self.assertEqual(self.tablica(muscle='Plecy'), [r.json()['id']])
+
+    def test_filtry_nie_omijaja_zasad_widocznosci(self):
+        self.ewa.put('/api/profile/', {'profile_public': False}, format='json')
+        prywatny = klient('jan')
+        sesja(prywatny, self.nogi, [(100, 5)])
+        self.assertEqual(self.tablica(muscle='Nogi'), [])
+
+
+class EnkapsulacjaPlanuTest(TestCase):
+    """Logika planu zamknięta w modelu: WorkoutPlan.objects (QuerySet) i metody planu."""
+
+    def setUp(self):
+        self.autor, self.ewa = klient('autor'), klient('ewa')
+        self.u_autor, self.u_ewa = User.objects.get(username='autor'), User.objects.get(username='ewa')
+        self.ex = cwiczenie()
+        self.publiczny = WorkoutPlan.objects.get(pk=self.autor.post('/api/plans/', plan_payload(self.ex), format='json').json()['id'])
+        self.prywatny = WorkoutPlan.objects.get(
+            pk=self.autor.post('/api/plans/', plan_payload(self.ex, public=False, title='Tajny'), format='json').json()['id'])
+
+    def test_queryset_widocznosci_i_wyszukiwania(self):
+        self.assertEqual(set(WorkoutPlan.objects.visible_to(self.u_ewa)), {self.publiczny})
+        self.assertEqual(set(WorkoutPlan.objects.visible_to(self.u_autor)), {self.publiczny, self.prywatny})
+        self.assertEqual(list(WorkoutPlan.objects.for_scope(self.u_autor, 'public')), [self.publiczny])
+        self.assertEqual(list(WorkoutPlan.objects.owned_by(self.u_autor).search(text='tajn')), [self.prywatny])
+        self.publiczny.is_hidden = True
+        self.publiczny.save()
+        self.assertFalse(WorkoutPlan.objects.public().exists())
+
+    def test_uprawnienia_planu(self):
+        self.assertTrue(self.prywatny.is_owned_by(self.u_autor))
+        self.assertFalse(self.prywatny.can_be_viewed_by(self.u_ewa))
+        self.assertTrue(self.publiczny.can_be_viewed_by(self.u_ewa))
+        self.assertIsNotNone(self.publiczny.fork_error(self.u_autor))   # własnego planu się nie klonuje
+        self.assertIsNotNone(self.prywatny.fork_error(self.u_ewa))
+        self.assertIsNone(self.publiczny.fork_error(self.u_ewa))
+        self.assertTrue(self.publiczny.fits_equipment(['barbell', 'dumbbell']))
+        self.assertFalse(self.publiczny.fits_equipment(['dumbbell']))
+
+    def test_klonowanie_metoda_modelu(self):
+        self.ewa.post('/api/tests/', {'exercise': self.ex.id, 'protocol': '1rm', 'weight': 100, 'reps': 1}, format='json')
+        kopia, wiersze = self.publiczny.fork_for(self.u_ewa, share_progress=True)
+        self.assertEqual((kopia.creator, kopia.parent_plan, kopia.is_public), (self.u_ewa, self.publiczny, False))
+        self.assertTrue(kopia.share_progress_with_author)
+        self.assertEqual(kopia.exercises.count(), 1)
+        self.assertEqual(wiersze[0]['suggested_weight'], 80)          # 80% z 1RM 100 kg
+        self.assertEqual(kopia.consultation_thread(self.u_ewa), self.publiczny)   # pytania trafiają do autora
+
+    def test_ostatnie_serie_z_informacja_o_rozgrzewce(self):
+        self.ewa.post('/api/sessions/', {'sets': [
+            {'exercise': self.ex.id, 'set_number': 1, 'weight': 40, 'reps': 10, 'is_warmup': True},
+            {'exercise': self.ex.id, 'set_number': 2, 'weight': 36, 'reps': 8}]}, format='json')
+        last = self.ewa.get(f'/api/sessions/last-for-exercise/{self.ex.id}/').json()['last_sets']
+        self.assertEqual([(s['weight'], s['reps'], s['is_warmup']) for s in last], [(40, 10, True), (36, 8, False)])
